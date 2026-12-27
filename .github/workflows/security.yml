@@ -1,0 +1,107 @@
+# SAST, SCA, secrets and workflows. Called by build.yml before every release, and on its own every week
+# to catch flaws found later. An exception is justified in the code, next to the line.
+name: security
+on:
+  workflow_call:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 5 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  go:
+    name: gosec, govulncheck
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        goos: [linux, windows]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - run: |
+          go install github.com/securego/gosec/v2/cmd/gosec@v2.31.0
+          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+      - name: gosec (SAST)
+        run: GOOS=${{ matrix.goos }} "$(go env GOPATH)/bin/gosec" -quiet -severity medium -confidence medium .
+      - name: govulncheck (SCA)
+        run: GOOS=${{ matrix.goos }} "$(go env GOPATH)/bin/govulncheck" .
+
+  semgrep:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: >-
+          docker run --rm -v "$PWD:/src:ro" -w /src docker.io/semgrep/semgrep@sha256:0c0fe9fef107f51e1f5b14be4214f6763da376af817efef17e30a859671dbdf9
+          semgrep scan --metrics=off --error --config p/javascript --config p/golang --config p/secrets --config p/security-audit
+
+  secrets-and-workflows:
+    name: gitleaks, zizmor
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # gitleaks reads the whole history
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - run: go run github.com/zricethezav/gitleaks/v8@v8.30.1 git --redact --no-banner .
+      - run: docker run --rm -v "$PWD:/src:ro" -w /src ghcr.io/zizmorcore/zizmor@sha256:e308cf5848d9660e463ad07280f5bc009d4c4ea3a5ed4f851a1e1b72b5828248 --offline .github
+
+  codeql:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write # puts the alerts in the Security tab
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { language: go, build: autobuild }
+          - { language: javascript-typescript, build: none }
+          - { language: actions, build: none }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: matrix.language == 'go'
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build }}
+          queries: security-extended
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          category: /language:${{ matrix.language }}
+
+  dependencies:
+    name: dependency-review
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          fail-on-severity: moderate

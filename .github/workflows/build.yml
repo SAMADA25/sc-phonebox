@@ -1,0 +1,112 @@
+name: build
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+jobs:
+  security:
+    uses: $/.github/workflows/security.yml
+    permissions:
+      contents: read
+      security-events: write
+
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: gofmt
+        if: runner.os == 'Linux'
+        run: test -z "$(gofmt -l .)"
+      - run: go vet .
+      - run: go test -race .
+        if: runner.os == 'Linux'
+      - run: go test .
+        if: runner.os == 'Windows'
+      - name: Real install on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./.github/test-install.ps1
+
+  build:
+    needs: [test, security]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Build and package
+        run: |
+          v=dev; [ "$GITHUB_REF_TYPE" = tag ] && v="$GITHUB_REF_NAME"
+          export CGO_ENABLED=0 GOARCH=amd64
+          mkdir -p dist/win dist/linux
+          GOOS=windows go build -trimpath -ldflags "-s -w -H windowsgui -X main.version=$v" -o dist/win/sc-phonebox.exe .
+          GOOS=linux go build -trimpath -ldflags "-s -w -X main.version=$v" -o dist/linux/sc-phonebox .
+          # The licences go with every copy.
+          for m in $(go list -deps -f '{{with .Module}}{{if not .Main}}{{.Path}}{{end}}{{end}}' . | sort -u); do
+            d=$(go list -m -f '{{.Dir}}' "$m")
+            for f in "$d"/LICENSE* "$d"/NOTICE*; do [ -f "$f" ] && { echo "===== $m : $(basename "$f")"; cat "$f"; echo; }; done
+          done > dist/THIRD-PARTY-LICENCES.txt || true
+          { echo "===== Lucide"; cat ui/LICENSE-lucide.txt; } >> dist/THIRD-PARTY-LICENCES.txt
+          for o in win linux; do cp README.md LICENSE-RSI.txt dist/THIRD-PARTY-LICENCES.txt dist/$o/; done
+          (cd dist/win && zip -q ../sc-phonebox-windows.zip *)
+          tar -C dist/linux -czf dist/sc-phonebox-linux.tar.gz .
+      - name: Component list (SBOM)
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          path: dist/win
+          format: spdx-json
+          output-file: dist/sc-phonebox-sbom.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+      - run: cd dist && sha256sum sc-phonebox-* > SHA256SUMS.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sc-phonebox
+          path: |
+            dist/sc-phonebox-*
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      id-token: write # signs the provenance
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sc-phonebox
+      - run: sha256sum -c SHA256SUMS.txt
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: sc-phonebox-*
+      - run: gh release create "$GITHUB_REF_NAME" sc-phonebox-* SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
