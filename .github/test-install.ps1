@@ -5,7 +5,17 @@ go build -ldflags '-H windowsgui' -o "$env:RUNNER_TEMP\sc-phonebox.exe" .
 if ($LASTEXITCODE) { throw 'build' }
 $cfg = "$env:APPDATA\PhoneBox\config.json"
 New-Item -ItemType Directory -Force (Split-Path $cfg) | Out-Null
-'{"port":8765,"pages":[{"id":"home"}],"shortcuts":[]}' | Set-Content $cfg
+# like the default file of a new PhoneBox: comments, and pages that are only template names
+@'
+{
+  // Settings: http://127.0.0.1:8765
+  "port": 8765,
+  "pages": [
+    { "template": "home" }, /* first page */
+  ],
+  "shortcuts": []
+}
+'@ | Set-Content $cfg
 $exe = "$env:LOCALAPPDATA\sc-phonebox\sc-phonebox.exe"
 
 foreach ($n in 1, 2) {   # the second time is an update, with sc-phonebox already running

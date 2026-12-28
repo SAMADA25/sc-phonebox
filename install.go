@@ -43,6 +43,47 @@ func put(list any, item map[string]any, at int) []any {
 	return append(l[:at:at], append([]any{item}, l[at:]...)...)
 }
 
+// plainJSON blanks what PhoneBox accepts in its config and encoding/json does not: a BOM, comments and trailing commas.
+// A config that was never saved from the PhoneBox settings page is its commented default file.
+func plainJSON(b []byte) []byte {
+	b = bytes.Clone(bytes.TrimPrefix(b, []byte("\xef\xbb\xbf")))
+	comma := -1 // the last comma, while only spaces and comments follow it
+	for i := 0; i < len(b); i++ {
+		switch c := b[i]; {
+		case c == '"':
+			comma = -1
+			for i++; i < len(b) && b[i] != '"'; i++ {
+				if b[i] == '\\' {
+					i++
+				}
+			}
+		case bytes.HasPrefix(b[i:], []byte("//")):
+			for ; i < len(b) && b[i] != '\n'; i++ {
+				b[i] = ' '
+			}
+		case bytes.HasPrefix(b[i:], []byte("/*")):
+			n := bytes.Index(b[i+2:], []byte("*/"))
+			if n < 0 {
+				return b // unclosed: the decoder reports it
+			}
+			for end := i + n + 4; i < end; i++ {
+				b[i] = ' '
+			}
+			i--
+		case c == ',':
+			comma = i
+		case c == '}' || c == ']':
+			if comma >= 0 {
+				b[comma] = ' '
+			}
+			comma = -1
+		case c != ' ' && c != '\t' && c != '\r' && c != '\n':
+			comma = -1
+		}
+	}
+	return b
+}
+
 // install adds (or updates) the page and the key in this computer's PhoneBox config.
 func install() error {
 	exe, err := os.Executable()
@@ -62,7 +103,7 @@ func installFor(exe string) error {
 	if err != nil {
 		return fmt.Errorf("PhoneBox is not installed here: %w", err)
 	}
-	dec := json.NewDecoder(bytes.NewReader(old))
+	dec := json.NewDecoder(bytes.NewReader(plainJSON(old)))
 	dec.UseNumber()
 	var c map[string]any
 	if err := dec.Decode(&c); err != nil {

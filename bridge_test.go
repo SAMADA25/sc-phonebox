@@ -202,3 +202,19 @@ func TestPage(t *testing.T) {
 		}
 	}
 }
+
+func TestPlainJSON(t *testing.T) {
+	in := "\xef\xbb\xbf{\n// a \"comment\", with }\n\"url\": \"http://x/*no*/,]\", \"q\": \"\\\"//\\\\\", /* b, */\n\"l\": [1, 2, /* c */ ], // d\n}"
+	var got map[string]any
+	if err := json.Unmarshal(plainJSON([]byte(in)), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got["url"] != "http://x/*no*/,]" || got["q"] != `"//\` || len(got["l"].([]any)) != 2 {
+		t.Fatalf("%v", got)
+	}
+	for _, bad := range []string{"", "{", "{/*", "{\"a", "{\"a\\", "[1,,]", "/"} { // still refused, and no panic
+		if json.Unmarshal(plainJSON([]byte(bad)), &got) == nil {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+}
